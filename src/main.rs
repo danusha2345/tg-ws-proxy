@@ -36,6 +36,9 @@ struct Args {
     /// Forbid HTTP/80 recovery for the chunk relay.
     #[arg(long)]
     worker_tls_only: bool,
+    /// Allow recovery over HTTP when the Worker TLS connection fails.
+    #[arg(long, conflicts_with = "worker_tls_only")]
+    allow_worker_http_fallback: bool,
     #[arg(long, default_value_t = 1443, env = "TG_WS_PROXY_PORT")]
     port: u16,
 
@@ -191,7 +194,8 @@ async fn main() -> Result<()> {
     config.pool_size = args.pool_size;
     config.fallback_cfproxy = args.cfproxy && !args.no_cfproxy;
     config.cfproxy_h2_media = !args.no_h2;
-    config.worker_tls_only = args.worker_tls_only;
+    config.worker_tls_only =
+        args.worker_tls_only || (!args.no_secure && !args.allow_worker_http_fallback);
     if !args.cfproxy_domain.is_empty() {
         config.cfproxy_domains = normalize_domains(args.cfproxy_domain.iter().map(String::as_str))?;
     }

@@ -191,6 +191,34 @@ pub struct MessageSplitter {
 }
 
 impl MessageSplitter {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.cipher_buffer.is_empty()
+    }
+
+    pub(crate) fn storage_kib_after_append(&self, bytes: usize) -> usize {
+        if self.disabled {
+            return 0;
+        }
+        [&self.cipher_buffer, &self.plain_buffer]
+            .into_iter()
+            .map(|buf| {
+                let needed = buf.len() + bytes;
+                if needed > buf.capacity() {
+                    needed.max(buf.capacity() * 2).max(8)
+                } else {
+                    buf.capacity()
+                }
+            })
+            .sum::<usize>()
+            .div_ceil(1024)
+    }
+
+    pub(crate) fn release_empty_buffers(&mut self) {
+        debug_assert!(!self.has_pending());
+        self.cipher_buffer = Vec::new();
+        self.plain_buffer = Vec::new();
+    }
+
     #[must_use]
     pub fn new(relay_init: &[u8; 64], transport: Transport, max_buffer: usize) -> Self {
         let key: [u8; 32] = relay_init[8..40].try_into().expect("fixed slice");

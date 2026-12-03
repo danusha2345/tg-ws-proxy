@@ -23,7 +23,7 @@ data class ProxySettings(
     val workerDomains: String,
     val fakeTlsDomain: String,
     val maskingUpstream: String,
-    val workerTlsOnly: Boolean = false,
+    val workerTlsOnly: Boolean = true,
     val cfproxyH2Media: Boolean = true,
 )
 
@@ -70,7 +70,7 @@ class ProxyPreferences(context: Context) {
             workerDomains = preferences.getString(KEY_WORKER_DOMAINS, "").orEmpty(),
             fakeTlsDomain = preferences.getString(KEY_FAKE_TLS, "").orEmpty(),
             maskingUpstream = preferences.getString(KEY_MASKING, "").orEmpty(),
-            workerTlsOnly = preferences.getBoolean(KEY_WORKER_TLS_ONLY, false),
+            workerTlsOnly = preferences.getBoolean(KEY_WORKER_TLS_ONLY, !preferences.getBoolean(KEY_NO_SECURE, false)),
         )
     }
 

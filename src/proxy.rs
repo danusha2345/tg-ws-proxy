@@ -74,12 +74,13 @@ struct ProxyInner {
     pool: WsPool,
     http_relay: HttpRelayConnector,
     h2: H2Connector,
+    masking_slots: Semaphore,
     connection_limit: Arc<Semaphore>,
     redirect_until: Mutex<HashMap<DcKey, Instant>>,
     dc_fail_until: Mutex<HashMap<DcKey, Instant>>,
     ip_fail_until: Mutex<HashMap<IpAddr, Instant>>,
     active_cf_domain: Mutex<HashMap<i16, String>>,
-    fake_tls_replays: Mutex<HashMap<[u8; 32], Instant>>,
+    fake_tls_replays: Mutex<HashMap<[u8; 32], (Instant, IpAddr)>>,
 }
 
 #[derive(Clone)]
@@ -100,6 +101,7 @@ impl Proxy {
         );
         Ok(Self {
             inner: Arc::new(ProxyInner {
+                masking_slots: Semaphore::new(config.max_connections / 4),
                 connection_limit: Arc::new(Semaphore::new(config.max_connections)),
                 config,
                 tls_config,
@@ -295,7 +297,13 @@ impl Proxy {
                 self.forward_masking_probe(stream, &hello, &label).await;
                 return Ok(None);
             };
-            if !self.register_fake_tls_hello(verified.client_random).await {
+            if !self
+                .register_fake_tls_hello(
+                    verified.client_random,
+                    label.parse::<SocketAddr>().unwrap_or(peer).ip(),
+                )
+                .await
+            {
                 Stats::increment(&self.inner.stats.connections_bad);
                 warn!(%label, "replayed Fake TLS ClientHello rejected");
                 return Ok(None);
@@ -342,6 +350,9 @@ impl Proxy {
             debug!(%label, "invalid Fake TLS probe closed; no masking upstream configured");
             return;
         };
+        let Ok(_slot) = self.inner.masking_slots.try_acquire() else {
+            return;
+        };
         let connected = timeout(
             CONNECT_TIMEOUT,
             TcpStream::connect((upstream.as_str(), 443)),
@@ -356,10 +367,11 @@ impl Proxy {
             return;
         }
         Stats::increment(&self.inner.stats.connections_masked);
-        if origin.write_all(initial).await.is_err() {
-            return;
-        }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut origin).await;
+        let _ = timeout(Duration::from_secs(120), async {
+            origin.write_all(initial).await?;
+            tokio::io::copy_bidirectional(&mut client, &mut origin).await
+        })
+        .await;
     }
 
     #[allow(clippy::too_many_lines)]
@@ -371,6 +383,15 @@ impl Proxy {
         let test = self.inner.config.force_test_dc || client_init.dc >= 10_000;
         if client_init.dc >= 10_000 {
             client_init.dc -= 10_000;
+        }
+        if self
+            .inner
+            .config
+            .fallback_ip(client_init.dc, test)
+            .is_none()
+            && !self.inner.config.dc_redirects.contains_key(&client_init.dc)
+        {
+            bail!("unsupported Telegram DC");
         }
         let key = DcKey {
             dc: client_init.dc,
@@ -921,14 +942,24 @@ impl Proxy {
         }
     }
 
-    async fn register_fake_tls_hello(&self, client_random: [u8; 32]) -> bool {
+    async fn register_fake_tls_hello(&self, client_random: [u8; 32], source: IpAddr) -> bool {
         let now = Instant::now();
         let mut replays = self.inner.fake_tls_replays.lock().await;
-        replays.retain(|_, seen| now.duration_since(*seen) < FAKE_TLS_REPLAY_WINDOW);
-        if replays.contains_key(&client_random) || replays.len() >= MAX_FAKE_TLS_REPLAY_ENTRIES {
+        let mut source_entries = 0;
+        replays.retain(|_, (seen, owner)| {
+            let live = now.duration_since(*seen) < FAKE_TLS_REPLAY_WINDOW;
+            if live && *owner == source {
+                source_entries += 1;
+            }
+            live
+        });
+        if source_entries >= MAX_FAKE_TLS_REPLAY_ENTRIES / 16
+            || replays.contains_key(&client_random)
+            || replays.len() >= MAX_FAKE_TLS_REPLAY_ENTRIES
+        {
             return false;
         }
-        replays.insert(client_random, now);
+        replays.insert(client_random, (now, source));
         true
     }
 }
@@ -1038,6 +1069,22 @@ async fn read_proxy_v1_header(stream: &mut TcpStream) -> Result<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+static SPLITTER_KIB: Semaphore = Semaphore::const_new(256 * 1024);
+
+fn reserve_splitter_storage(
+    budget: &mut tokio::sync::SemaphorePermit<'static>,
+    required: usize,
+) -> io::Result<()> {
+    let extra = required.saturating_sub(budget.num_permits());
+    if extra > 0 {
+        let permit = SPLITTER_KIB
+            .try_acquire_many(u32::try_from(extra).unwrap_or(u32::MAX))
+            .map_err(|_| io::Error::other("MTProto splitter memory budget exhausted"))?;
+        budget.merge(permit);
+    }
+    Ok(())
+}
+
 async fn bridge_websocket(
     mut client: PreparedClient,
     websocket: RawWebSocket,
@@ -1057,9 +1104,15 @@ async fn bridge_websocket(
     let mut download_bytes = 0_u64;
 
     let upload = async {
+        let mut budget = SPLITTER_KIB.try_acquire_many(0).expect("zero permits");
+        let mut deadline = None;
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
-            let read = client.reader.read(&mut buffer).await?;
+            let read = if let Some(end) = deadline {
+                tokio::time::timeout_at(end, client.reader.read(&mut buffer)).await??
+            } else {
+                client.reader.read(&mut buffer).await?
+            };
             if read == 0 {
                 if let Some(splitter) = &mut splitter {
                     for tail in splitter.flush() {
@@ -1080,7 +1133,20 @@ async fn bridge_websocket(
                 upstream_crypto
                     .telegram_encrypt
                     .apply_keystream(&mut encrypted);
+                reserve_splitter_storage(&mut budget, splitter.storage_kib_after_append(read))?;
                 let parts = splitter.split_reencrypted(&data, &encrypted);
+                if splitter.has_pending() {
+                    if deadline.is_none() || !parts.is_empty() {
+                        deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+                    }
+                } else {
+                    deadline = None;
+                    if budget.num_permits() > 256 {
+                        splitter.release_empty_buffers();
+                        let count = budget.num_permits();
+                        drop(budget.split(count));
+                    }
+                }
                 if !parts.is_empty() {
                     up_sender
                         .send_batch(parts.iter().map(Vec::as_slice))
@@ -1338,12 +1404,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_quota_preserves_other_clients_and_replay_protection() {
+        let proxy = Proxy::new(ProxyConfig::default()).unwrap();
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        let second: IpAddr = "192.0.2.2".parse().unwrap();
+        {
+            let mut cache = proxy.inner.fake_tls_replays.lock().await;
+            for seq in 0..MAX_FAKE_TLS_REPLAY_ENTRIES / 16 {
+                let mut random = [0; 32];
+                random[..4].copy_from_slice(&u32::try_from(seq).unwrap().to_le_bytes());
+                cache.insert(random, (Instant::now(), first));
+            }
+        }
+        assert!(!proxy.register_fake_tls_hello([255; 32], first).await);
+        assert!(!proxy.register_fake_tls_hello([0; 32], second).await);
+        assert!(proxy.register_fake_tls_hello([255; 32], second).await);
+    }
+
+    #[tokio::test]
     async fn fake_tls_client_random_is_single_use_within_replay_window() {
         let proxy = Proxy::new(ProxyConfig::default()).unwrap();
         let random = [7_u8; 32];
-        assert!(proxy.register_fake_tls_hello(random).await);
-        assert!(!proxy.register_fake_tls_hello(random).await);
-        assert!(proxy.register_fake_tls_hello([8_u8; 32]).await);
+        assert!(
+            proxy
+                .register_fake_tls_hello(random, "127.0.0.1".parse().unwrap())
+                .await
+        );
+        assert!(
+            !proxy
+                .register_fake_tls_hello(random, "127.0.0.1".parse().unwrap())
+                .await
+        );
+        assert!(
+            proxy
+                .register_fake_tls_hello([8_u8; 32], "127.0.0.1".parse().unwrap())
+                .await
+        );
     }
 
     #[test]

@@ -71,7 +71,7 @@ impl Default for DesktopConfig {
             cfproxy_worker_domain: Vec::new(),
             force_test_dc: false,
             no_secure: false,
-            worker_tls_only: false,
+            worker_tls_only: true,
             routing_defaults_version: 2,
             ws_keepalive_interval: 30,
             language: default_language(),
@@ -217,7 +217,7 @@ impl DesktopConfig {
             cfproxy_h2_media: self.cfproxy_h2_media,
             force_test_dc: self.force_test_dc,
             disable_secure: self.no_secure,
-            worker_tls_only: self.worker_tls_only,
+            worker_tls_only: self.worker_tls_only && !self.no_secure,
             cfproxy_worker_domains: Vec::new(),
             ..crate::config::ProxyConfig::default()
         };

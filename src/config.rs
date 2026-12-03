@@ -109,7 +109,7 @@ impl Default for ProxyConfig {
                 .collect(),
             cfproxy_worker_domains: Vec::new(),
             disable_secure: false,
-            worker_tls_only: false,
+            worker_tls_only: true,
             fake_tls_domain: None,
             masking_upstream: None,
             proxy_protocol: false,

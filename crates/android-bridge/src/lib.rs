@@ -33,7 +33,7 @@ struct MobileConfig {
     cfproxy_h2_media: bool,
     #[serde(default)]
     no_secure: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     worker_tls_only: bool,
     #[serde(default)]
     worker_domains: Vec<String>,
@@ -127,7 +127,7 @@ fn build_proxy_config(config: &MobileConfig) -> Result<ProxyConfig> {
         fallback_cfproxy: config.fallback_cfproxy,
         cfproxy_h2_media: config.cfproxy_h2_media,
         disable_secure: config.no_secure,
-        worker_tls_only: config.worker_tls_only,
+        worker_tls_only: config.worker_tls_only && !config.no_secure,
         cfproxy_worker_domains: normalize_domains(
             config.worker_domains.iter().map(String::as_str),
         )?,
