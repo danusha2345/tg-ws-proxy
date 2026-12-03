@@ -82,6 +82,6 @@ class LogActivity : Activity() {
     }
 
     companion object {
-        private const val MAX_VISIBLE_LOG_BYTES = 256 * 1024L
+        private const val MAX_VISIBLE_LOG_BYTES = 64 * 1024L
     }
 }

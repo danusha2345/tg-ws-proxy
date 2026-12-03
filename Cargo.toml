@@ -39,6 +39,7 @@ required-features = ["desktop"]
 
 [features]
 default = []
+media-quic = ["reqwest/http3"]
 desktop = [
     "dep:arboard",
     "dep:eframe",

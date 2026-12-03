@@ -13,8 +13,13 @@ const ADDRESS_DELAY: Duration = Duration::from_millis(250);
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PENDING: usize = 4;
 
-pub(crate) async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
-    let addresses = lookup_host((host, port)).await?.collect();
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    resolved: impl FnOnce(usize),
+) -> io::Result<TcpStream> {
+    let addresses: Vec<_> = lookup_host((host, port)).await?.collect();
+    resolved(addresses.len());
     race_addresses(addresses, TcpStream::connect).await
 }
 

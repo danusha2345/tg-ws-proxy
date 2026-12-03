@@ -34,6 +34,7 @@ struct RangeLimits {
 
 pub struct HttpRelayConnector {
     client: Client,
+    range_h2: Client,
     plain_until: Mutex<HashMap<String, Instant>>,
 }
 
@@ -61,8 +62,20 @@ impl HttpRelayConnector {
             .tls_backend_preconfigured((*tls_config()).clone())
             .user_agent("tg-ws-proxy-relay/1")
             .build()?;
+        let mut tls = (*tls_config()).clone();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let range_h2 = Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .http2_prior_knowledge()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .tls_backend_preconfigured(tls)
+            .build()?;
         Ok(Self {
             client,
+            range_h2,
             plain_until: Mutex::new(HashMap::new()),
         })
     }
@@ -89,15 +102,12 @@ impl HttpRelayConnector {
         let scheme = if plain { "http" } else { "https" };
         let mut base = format!("{scheme}://{domain}/relay");
         let path = format!("/open?sid={sid}&dst={dst}");
-        let attempt = timeout(
+        let result = timeout(
             Duration::from_secs(6),
             request(&self.client, Method::POST, &(base.clone() + &path), init, 1),
         )
-        .await;
-        let result = match attempt {
-            Ok(result) => result,
-            Err(_) => Err(anyhow!("relay TLS opening timed out")),
-        };
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("relay TLS opening timed out")));
         let reply = match result {
             Ok(reply) => reply,
             Err(error) if !plain && !tls_only && permits_plain_retry(&error) => {
@@ -142,8 +152,19 @@ impl HttpRelayConnector {
                 .filter(|value| (CHUNK_BYTES..=MAX_RANGE_BYTES).contains(value))
                 .unwrap_or(14336),
         };
+        let alternate =
+            (media && ranges && base.starts_with("https://")).then(|| self.range_h2.clone());
         let task = tokio::spawn(async move {
-            let result = relay(&client, &base, &sid, remote, ranges, media, limits).await;
+            let result = relay(
+                (&client, alternate.as_ref()),
+                &base,
+                &sid,
+                remote,
+                ranges,
+                media,
+                limits,
+            )
+            .await;
             if let Err(error) = result {
                 tracing::warn!(%error, "HTTP relay session failed");
             }
@@ -287,7 +308,7 @@ async fn request_bounded(
 }
 
 async fn relay(
-    client: &Client,
+    clients: (&Client, Option<&Client>),
     base: &str,
     sid: &str,
     stream: DuplexStream,
@@ -295,6 +316,7 @@ async fn relay(
     media: bool,
     limits: RangeLimits,
 ) -> Result<()> {
+    let client = clients.0;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let upload = async {
         let mut seq = 0_u64;
@@ -320,7 +342,7 @@ async fn relay(
     };
     let download = async {
         if ranges {
-            return download_ranges(client, base, sid, &mut writer, media, limits).await;
+            return download_ranges(clients, base, sid, &mut writer, media, limits).await;
         }
         let mut seq = 0_u64;
         loop {
@@ -490,18 +512,24 @@ fn missing_range(
 
 #[allow(clippy::too_many_lines)]
 async fn download_ranges<W: AsyncWrite + Unpin>(
-    client: &Client,
+    clients: (&Client, Option<&Client>),
     base: &str,
     sid: &str,
     writer: &mut W,
     media: bool,
     limits: RangeLimits,
 ) -> Result<()> {
-    type Pending<'a> = BoxFuture<'a, Option<(u64, usize, Result<Reply>)>>;
+    type Pending<'a> = BoxFuture<'a, Option<(u64, usize, bool, Result<Reply>)>>;
     let mut requests: FuturesUnordered<Pending<'_>> = FuturesUnordered::new();
     let mut in_flight = BTreeMap::new();
     let mut cancellations = HashMap::<u64, Vec<AbortHandle>>::new();
-    let start_request = |offset, size, ack| {
+    let mut prefer_h2 = false;
+    let start_request = |offset, size, ack, use_h2| {
+        let client = if use_h2 {
+            clients.1.unwrap_or(clients.0)
+        } else {
+            clients.0
+        };
         let url = format!("{base}/range?sid={sid}&offset={offset}&size={size}&ack={ack}");
         let (handle, registration) = AbortHandle::new_pair();
         let future = async move {
@@ -510,7 +538,7 @@ async fn download_ranges<W: AsyncWrite + Unpin>(
             Abortable::new(fetch, registration)
                 .await
                 .ok()
-                .map(|reply| (offset, size, reply))
+                .map(|reply| (offset, size, use_h2, reply))
         }
         .boxed();
         (future, handle)
@@ -521,6 +549,7 @@ async fn download_ranges<W: AsyncWrite + Unpin>(
     let mut delivered = 0_u64;
     let mut end = None;
     let mut hol_restarts = 0;
+    let mut last_delivery = Instant::now();
     loop {
         while let Some(data) = ready.remove(&delivered) {
             if let Some(handles) = cancellations.remove(&delivered) {
@@ -531,6 +560,7 @@ async fn download_ranges<W: AsyncWrite + Unpin>(
             in_flight.remove(&delivered);
             writer.write_all(&data).await?;
             delivered += data.len() as u64;
+            last_delivery = Instant::now();
             hol_restarts = 0;
         }
         if end.is_some_and(|end| delivered >= end) {
@@ -554,34 +584,69 @@ async fn download_ranges<W: AsyncWrite + Unpin>(
                 size = size.min(4096);
             }
             in_flight.insert(offset, (size, Instant::now()));
-            let (request, handle) = start_request(offset, size, delivered);
+            let (request, handle) = start_request(offset, size, delivered, prefer_h2);
             cancellations.entry(offset).or_default().push(handle);
             requests.push(request);
         }
+        // Use the prefix request's age: unrelated completions must not reset its deadline.
+        let hedge_delay = if !ready.is_empty() {
+            Some(Duration::from_millis(500))
+        } else if media {
+            Some(Duration::from_millis(2500))
+        } else {
+            None
+        };
+        let hedge_at = in_flight
+            .get(&delivered)
+            .and_then(|(_, since)| hedge_delay.map(|delay| last_delivery.max(*since) + delay));
         let result = tokio::select! {
             result = requests.next() => result,
-            () = sleep(Duration::from_millis(500)), if !ready.is_empty() && hol_restarts < 2 => {
-                if in_flight.get(&delivered).is_some_and(|(_, since)| since.elapsed() >= Duration::from_millis(500)) {
-                    // Later ranges arrived, so these bytes already exist on the server.
-                    // Race one copy of the missing prefix, leaving healthy neighbors alone.
-                    let size = in_flight[&delivered].0;
-                    let (request, handle) = start_request(delivered, size, delivered);
-                    cancellations.entry(delivered).or_default().push(handle);
-                    requests.push(request);
-                    in_flight.insert(delivered, (size, Instant::now()));
-                    hol_restarts += 1;
+            () = async {
+                if let Some(at) = hedge_at {
+                    tokio::time::sleep_until(at.into()).await;
                 }
+            }, if hedge_at.is_some() && hol_restarts == 0 => {
+                let size = in_flight[&delivered].0;
+                let (request, handle) = start_request(delivered, size, delivered, clients.1.is_some() && !prefer_h2);
+                cancellations.entry(delivered).or_default().push(handle);
+                requests.push(request);
+                hol_restarts += 1;
                 continue;
             }
         };
         let Some(result) = result else {
             bail!("relay range scheduler exhausted before EOF");
         };
-        let Some((offset, size, result)) = result else {
+        let Some((offset, size, used_h2, result)) = result else {
             continue;
         };
         if offset < delivered || ready.contains_key(&offset) {
             continue;
+        }
+        let valid_data = result.as_ref().is_ok_and(|reply| {
+            reply.protocol
+                && reply.status == StatusCode::OK
+                && reply.offset == Some(offset)
+                && !reply.body.is_empty()
+        });
+        if valid_data && offset == delivered {
+            prefer_h2 = used_h2;
+        } else if !valid_data && used_h2 {
+            prefer_h2 = false;
+        }
+        if !valid_data
+            && cancellations
+                .get(&offset)
+                .is_some_and(|handles| handles.len() == 2)
+        {
+            // The other copy is still pending. Keep its range reserved.
+            cancellations.remove(&offset);
+            continue;
+        }
+        if let Some(handles) = cancellations.remove(&offset) {
+            for handle in handles {
+                handle.abort();
+            }
         }
         in_flight.remove(&offset);
         match result {
@@ -810,7 +875,7 @@ mod tests {
         let (mut output, mut input) = tokio::io::duplex(64 * 1024);
         let transfer = tokio::spawn(async move {
             download_ranges(
-                &client,
+                (&client, None),
                 &base,
                 "test-session",
                 &mut output,
@@ -890,7 +955,7 @@ mod tests {
         let (mut local, remote) = tokio::io::duplex(64 * 1024);
         let relay_task = tokio::spawn(async move {
             relay(
-                &client,
+                (&client, None),
                 &base,
                 "test-session",
                 remote,

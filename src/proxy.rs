@@ -409,17 +409,17 @@ impl Proxy {
         // H2 API uses CF DNS proxying, not Workers. It always uses verified TLS;
         // disable_secure only controls legacy WebSocket/Worker transports.
         if !test
-            && client_init.media
+            && (client_init.media || cfg!(feature = "media-quic"))
             && self.inner.config.fallback_cfproxy
             && self.inner.config.cfproxy_h2_media
         {
             let domains = self.cf_domains(client_init.dc).await;
-            let attempts = domains.into_iter().map(|base| async move {
+            let attempts = domains.iter().cloned().map(|base| async move {
                 let host = format!("kws{}.{}", client_init.dc, base);
                 match self.inner.h2.connect(&host).await {
                     Ok(session) => Some((session, base, host)),
                     Err(error) => {
-                        debug!(%host, %error, "CF HTTP2 unavailable");
+                        info!(%host, %error, dc=client_init.dc, media=client_init.media, "CF API preflight unavailable");
                         None
                     }
                 }
@@ -427,6 +427,11 @@ impl Proxy {
             if let Some((session, base, host)) =
                 first_available(attempts, 3, Duration::from_secs(8)).await
             {
+                let session = if let Some(other) = domains.iter().find(|domain| **domain != base) {
+                    session.with_alternate(&format!("kws{}.{other}", client_init.dc))
+                } else {
+                    session
+                };
                 self.inner
                     .active_cf_domain
                     .lock()
@@ -434,7 +439,7 @@ impl Proxy {
                     .insert(client_init.dc, base);
                 Stats::increment(&self.inner.stats.connections_cfproxy);
                 info!(label=%prepared.label, dc=client_init.dc, media=client_init.media,
-                    route="cloudflare-http2-api", %host, "upstream route connected without Worker");
+                    route=if session.uses_quic() { "cloudflare-http3-api" } else { "cloudflare-http2-api" }, %host, "upstream route connected without Worker");
                 return cf_h2::bridge(
                     prepared.reader,
                     prepared.writer,

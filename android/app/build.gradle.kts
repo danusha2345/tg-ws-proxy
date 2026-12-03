@@ -29,8 +29,8 @@ android {
         applicationId = "com.danusha.tgwsproxy"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.5.4"
+        versionCode = 24
+        versionName = "0.5.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -110,6 +110,8 @@ val buildRustAndroid by tasks.registering(Exec::class) {
         "--locked",
         "-p",
         "tg-ws-proxy-android",
+        "--features",
+        "tg-ws-proxy/media-quic",
     )
     inputs.files(
         fileTree("$repositoryRoot/src") { include("**/*.rs") },

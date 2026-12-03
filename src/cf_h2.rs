@@ -32,11 +32,12 @@ struct PollCapacityBusy;
 
 #[derive(Default)]
 struct HostState {
-    verified: Option<Instant>,
+    verified: Option<(Instant, Version)>,
     failed_until: Option<Instant>,
 }
 
 pub struct H2Connector {
+    quic: std::sync::OnceLock<Option<Client>>,
     client: Client,
     hosts: Mutex<HashMap<String, Arc<Mutex<HostState>>>>,
     normal_slots: Arc<Semaphore>,
@@ -45,8 +46,11 @@ pub struct H2Connector {
 
 #[derive(Clone)]
 pub struct H2Session {
+    quic: Option<Client>,
     client: Client,
     url: String,
+    alternate: Option<String>,
+    prefer_alternate_until: Arc<Mutex<Option<Instant>>>,
     state: Arc<Mutex<HostState>>,
     normal_slots: Arc<Semaphore>,
     poll_slots: Arc<Semaphore>,
@@ -57,6 +61,7 @@ impl H2Connector {
         let mut tls = (*tls_config()).clone();
         tls.alpn_protocols = vec![b"h2".to_vec()];
         Ok(Self {
+            quic: std::sync::OnceLock::new(),
             client: Client::builder()
                 .no_proxy()
                 .https_only(true)
@@ -91,43 +96,51 @@ impl H2Connector {
                 .is_none_or(|until| until <= Instant::now()),
             "H2 endpoint cooldown"
         );
-        if guard
-            .verified
-            .is_none_or(|since| since.elapsed() >= Duration::from_secs(60))
+        // Quinn binds its UDP endpoint inside the Tokio runtime; Android builds
+        // the proxy on the JNI thread before the runtime is available.
+        let quic = self.quic.get_or_init(build_quic_client).as_ref();
+        let version = if let Some((since, version)) = guard.verified
+            && since.elapsed() < Duration::from_secs(60)
         {
+            version
+        } else {
+            let url = format!("https://{host}/api");
             let probe = async {
-                let reply = self
-                    .client
-                    .head(format!("https://{host}/api"))
-                    .send()
-                    .await
-                    .map_err(reqwest::Error::without_url)?;
-                ensure!(
-                    reply.version() == Version::HTTP_2,
-                    "CF API did not negotiate HTTP/2"
-                );
-                ensure!(
-                    reply.status().is_success() || matches!(reply.status().as_u16(), 405 | 501),
-                    "CF API preflight HTTP {}",
-                    reply.status()
-                );
-                Ok::<_, anyhow::Error>(())
+                if let Some(quic) = quic {
+                    let udp = probe_version(quic, &url, Version::HTTP_3);
+                    let tcp = async {
+                        sleep(Duration::from_millis(300)).await;
+                        probe_version(&self.client, &url, Version::HTTP_2).await
+                    };
+                    futures_util::future::select_ok(vec![udp.boxed(), tcp.boxed()])
+                        .await
+                        .map(|(v, _)| v)
+                } else {
+                    probe_version(&self.client, &url, Version::HTTP_2).await
+                }
             };
             match timeout(Duration::from_secs(8), probe).await {
-                Ok(Ok(())) => guard.verified = Some(Instant::now()),
+                Ok(Ok(version)) => {
+                    guard.verified = Some((Instant::now(), version));
+                    tracing::info!(%host, ?version, "CF API endpoint negotiated");
+                    version
+                }
                 result => {
                     guard.failed_until = Some(Instant::now() + Duration::from_secs(30));
                     return match result {
                         Ok(Err(error)) => Err(error),
-                        _ => Err(anyhow::anyhow!("CF API preflight timed out")),
+                        _ => Err(anyhow::anyhow!("media endpoint preflight timed out")),
                     };
                 }
             }
-        }
+        };
         drop(guard);
         Ok(H2Session {
+            quic: quic.filter(|_| version == Version::HTTP_3).cloned(),
             client: self.client.clone(),
             url: format!("https://{host}/api"),
+            alternate: None,
+            prefer_alternate_until: Arc::default(),
             state,
             normal_slots: Arc::clone(&self.normal_slots),
             poll_slots: Arc::clone(&self.poll_slots),
@@ -135,8 +148,50 @@ impl H2Connector {
     }
 }
 
+fn build_quic_client() -> Option<Client> {
+    #[cfg(feature = "media-quic")]
+    {
+        Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .http3_prior_knowledge()
+            .tls_backend_preconfigured((*tls_config()).clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| tracing::warn!(%error, "QUIC unavailable"))
+            .ok()
+    }
+    #[cfg(not(feature = "media-quic"))]
+    None
+}
+
+async fn probe_version(client: &Client, url: &str, version: Version) -> Result<Version> {
+    let reply = client
+        .head(url)
+        .version(version)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    ensure!(reply.version() == version, "unexpected media HTTP version");
+    ensure!(
+        reply.status().is_success() || matches!(reply.status().as_u16(), 405 | 501),
+        "media preflight HTTP {}",
+        reply.status()
+    );
+    Ok(version)
+}
+
 impl H2Session {
-    async fn post_once(&self, body: Bytes, poll: bool) -> Result<Bytes> {
+    pub fn uses_quic(&self) -> bool {
+        self.quic.is_some()
+    }
+
+    pub fn with_alternate(mut self, host: &str) -> Self {
+        self.alternate = Some(format!("https://{host}/api"));
+        self
+    }
+
+    async fn post_once(&self, url: &str, body: Bytes, poll: bool, idle: Duration) -> Result<Bytes> {
         let _permit = if poll {
             Arc::clone(&self.poll_slots)
                 .try_acquire_owned()
@@ -147,12 +202,26 @@ impl H2Session {
         let header_wait = if poll || body.len() > REPLAY_BYTES {
             POLL_TIMEOUT
         } else {
-            BODY_IDLE
+            idle
+        };
+        let quic = if url == self.url {
+            let verified = self.state.lock().await.verified;
+            self.quic
+                .as_ref()
+                .filter(|_| verified.is_some_and(|(_, v)| v == Version::HTTP_3))
+        } else {
+            None
+        };
+        let version = if quic.is_some() {
+            Version::HTTP_3
+        } else {
+            Version::HTTP_2
         };
         let mut response = timeout(
             header_wait,
-            self.client
-                .post(&self.url)
+            quic.unwrap_or(&self.client)
+                .post(url)
+                .version(version)
                 .header("content-type", "application/octet-stream")
                 .header("accept-encoding", "identity")
                 .body(body)
@@ -162,7 +231,7 @@ impl H2Session {
         .context("H2 response headers timed out")?
         .map_err(reqwest::Error::without_url)?;
         ensure!(
-            response.version() == Version::HTTP_2,
+            response.version() == version,
             "CF API downgraded HTTP version"
         );
         if matches!(response.status().as_u16(), 403 | 404 | 429 | 444) {
@@ -190,7 +259,7 @@ impl H2Session {
             "CF API response too large"
         );
         let mut data = Vec::new();
-        while let Some(chunk) = timeout(BODY_IDLE, response.chunk())
+        while let Some(chunk) = timeout(idle, response.chunk())
             .await
             .context("H2 response body stalled")?
             .map_err(reqwest::Error::without_url)?
@@ -213,8 +282,41 @@ impl H2Session {
         let replayable =
             body.len() <= REPLAY_BYTES && body.get(..8).is_some_and(|key| key != [0; 8]);
         let attempts = if replayable && !poll { 3 } else { 1 };
+        let prefer_alternate = self
+            .prefer_alternate_until
+            .lock()
+            .await
+            .is_some_and(|until| until > Instant::now());
         for attempt in 0..attempts {
-            let result = self.post_once(body.clone(), poll).await;
+            let alternate = self
+                .alternate
+                .as_deref()
+                .filter(|_| prefer_alternate ^ (attempt == 1));
+            let url = alternate.unwrap_or(&self.url);
+            let idle = if attempts > 1 && attempt == 0 && self.alternate.is_some() {
+                Duration::from_secs(3)
+            } else {
+                BODY_IDLE
+            };
+            let result = self.post_once(url, body.clone(), poll, idle).await;
+            if result.as_ref().is_err_and(|e| !e.is::<PollCapacityBusy>())
+                && self.quic.is_some()
+                && url == self.url
+            {
+                let mut state = self.state.lock().await;
+                if state.verified.is_some_and(|(_, v)| v == Version::HTTP_3) {
+                    state.verified = Some((Instant::now(), Version::HTTP_2));
+                    tracing::info!("media QUIC failed; switched to HTTP/2");
+                }
+            }
+            if attempt == 1
+                && self.alternate.is_some()
+                && result.as_ref().is_ok_and(|data| data.len() > 4)
+            {
+                *self.prefer_alternate_until.lock().await =
+                    alternate.map(|_| Instant::now() + Duration::from_secs(60));
+                tracing::info!("H2 media recovered on alternate route");
+            }
             if result.is_ok() || attempt + 1 == attempts {
                 return result;
             }
@@ -549,6 +651,7 @@ mod tests {
                             .unwrap();
                         return;
                     }
+                    let alternate_path = request.uri().path() == "/backup";
                     let mut receive = request.into_body();
                     let mut body = Vec::new();
                     while let Some(data) = receive.data().await {
@@ -564,6 +667,9 @@ mod tests {
                     let mut status = 200;
                     if body[0] == 2 && retries.fetch_add(1, Ordering::Relaxed) == 0 {
                         status = 503;
+                    }
+                    if body[0] == 2 && status == 200 {
+                        assert!(alternate_path);
                     }
                     let reply = if body[0] == 3 {
                         vec![9; 512 * 1024]
@@ -597,8 +703,11 @@ mod tests {
             Version::HTTP_2
         );
         let session = H2Session {
+            quic: None,
             client,
+            alternate: Some(url.replace("/api", "/backup")),
             url,
+            prefer_alternate_until: Arc::default(),
             state: Arc::default(),
             normal_slots: Arc::new(Semaphore::new(16)),
             poll_slots: Arc::new(Semaphore::new(4)),
@@ -628,12 +737,30 @@ mod tests {
         );
         assert!(
             session
-                .post_once(Bytes::from(vec![4; 40]), false)
+                .post_once(&session.url, Bytes::from(vec![4; 40]), false, BODY_IDLE)
                 .await
                 .is_err(),
             "a truncated HTTP body must never be delivered"
         );
         assert_eq!(requests_seen.load(Ordering::Relaxed), 5);
+        // Model UDP becoming unavailable after a successful preflight. A failure
+        // before sending any bytes must retry a replayable packet through TCP.
+        let expected = requests_seen.load(Ordering::Relaxed);
+        let mut recovered = session.clone();
+        recovered.quic = Some(Client::builder().https_only(true).build().unwrap());
+        recovered.alternate = None;
+        *recovered.prefer_alternate_until.lock().await = None;
+        recovered.state.lock().await.verified = Some((Instant::now(), Version::HTTP_3));
+        let body = recovered
+            .post(Bytes::from(vec![5; 40]), false)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), &[5; 40]);
+        assert_eq!(
+            recovered.state.lock().await.verified.unwrap().1,
+            Version::HTTP_2
+        );
+        assert_eq!(requests_seen.load(Ordering::Relaxed), expected + 1);
         server.abort();
     }
 }

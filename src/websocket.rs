@@ -30,6 +30,26 @@ type WsSource = SplitStream<WsStream>;
 
 const TELEGRAM_FRONTING_SNI: &str = "sprinthost.ru";
 
+struct WsAttempt<'a> {
+    host: &'a str,
+    port: u16,
+    stage: &'static str,
+    addresses: usize,
+    peer: Option<std::net::SocketAddr>,
+    started: std::time::Instant,
+    finished: bool,
+}
+
+impl Drop for WsAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::info!(host=self.host, port=self.port, stage=self.stage, addresses=self.addresses,
+                peer=?self.peer, elapsed_ms=self.started.elapsed().as_millis(), outcome="cancelled",
+                "WS dial");
+        }
+    }
+}
+
 fn build_request(
     domain: &str,
     path: &str,
@@ -204,15 +224,30 @@ impl RawWebSocket {
         request_binary_subprotocol: bool,
         secure: bool,
     ) -> Result<Self, WebSocketError> {
-        timeout(operation_timeout, async {
-            let port = if secure { 443 } else { 80 };
-            let stream = crate::tcp_connect::connect(host, port).await?;
+        let port = if secure { 443 } else { 80 };
+        let mut attempt = WsAttempt {
+            host,
+            port,
+            stage: "dns",
+            addresses: 0,
+            peer: None,
+            started: std::time::Instant::now(),
+            finished: false,
+        };
+        let result = timeout(operation_timeout, async {
+            let stream = crate::tcp_connect::connect(host, port, |count| {
+                attempt.addresses = count;
+                attempt.stage = "tcp";
+            })
+            .await?;
+            attempt.peer = stream.peer_addr().ok();
             stream.set_nodelay(true)?;
             let socket = SockRef::from(&stream);
             let _ = socket.set_recv_buffer_size(buffer_size);
             let _ = socket.set_send_buffer_size(buffer_size);
 
             let stream = if secure {
+                attempt.stage = "tls";
                 let tls_server_name = sni.unwrap_or(domain);
                 let server_name = ServerName::try_from(tls_server_name.to_owned())
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS SNI"))?;
@@ -243,6 +278,7 @@ impl RawWebSocket {
                 Either::Right(stream)
             };
 
+            attempt.stage = "upgrade";
             let request = build_request(domain, path, request_binary_subprotocol, secure)?;
             let ws_config = WebSocketConfig::default()
                 .max_frame_size(Some(max_frame_size))
@@ -276,7 +312,19 @@ impl RawWebSocket {
             })
         })
         .await
-        .map_err(|_| WebSocketError::Timeout)?
+        .unwrap_or(Err(WebSocketError::Timeout));
+        attempt.finished = true;
+        let elapsed_ms = attempt.started.elapsed().as_millis();
+        match &result {
+            Err(error) => {
+                tracing::info!(host, domain, port, stage=attempt.stage, addresses=attempt.addresses,
+                peer=?attempt.peer, elapsed_ms, %error, "WS dial failed");
+            }
+            Ok(_) => {
+                tracing::info!(host, domain, port, peer=?attempt.peer, elapsed_ms, "WS dial connected");
+            }
+        }
+        result
     }
 
     pub async fn close(&self) {
