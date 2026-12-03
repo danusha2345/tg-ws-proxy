@@ -428,7 +428,30 @@ impl Proxy {
                 first_available(attempts, 3, Duration::from_secs(8)).await
             {
                 let session = if let Some(other) = domains.iter().find(|domain| **domain != base) {
-                    session.with_alternate(&format!("kws{}.{other}", client_init.dc))
+                    let backup = format!("kws{}.{other}", client_init.dc);
+                    let session = session.with_alternate(
+                        &backup,
+                        domains
+                            .iter()
+                            .find(|candidate| *candidate != other && **candidate != base)
+                            .map(|candidate| format!("kws{}.{candidate}", client_init.dc)),
+                    );
+                    if session.uses_quic()
+                        && let Ok(slot) = self.inner.h2.warm_slots.clone().try_acquire_owned()
+                    {
+                        let proxy = self.clone();
+                        let ready = session.warm_quic.clone();
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            if let Ok(peer) = proxy.inner.h2.connect(&backup).await
+                                && peer.uses_quic()
+                            {
+                                ready.store(true, std::sync::atomic::Ordering::Release);
+                                info!(host=%backup, "backup QUIC ready");
+                            }
+                        });
+                    }
+                    session
                 } else {
                     session
                 };

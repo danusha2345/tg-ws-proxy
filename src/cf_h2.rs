@@ -39,6 +39,7 @@ struct HostState {
 pub struct H2Connector {
     quic: std::sync::OnceLock<Option<Client>>,
     client: Client,
+    pub(crate) warm_slots: Arc<Semaphore>,
     hosts: Mutex<HashMap<String, Arc<Mutex<HostState>>>>,
     normal_slots: Arc<Semaphore>,
     poll_slots: Arc<Semaphore>,
@@ -50,6 +51,9 @@ pub struct H2Session {
     client: Client,
     url: String,
     alternate: Option<String>,
+    reserve: Option<String>,
+    retry_quic: Option<Client>,
+    pub(crate) warm_quic: Arc<std::sync::atomic::AtomicBool>,
     prefer_alternate_until: Arc<Mutex<Option<Instant>>>,
     state: Arc<Mutex<HostState>>,
     normal_slots: Arc<Semaphore>,
@@ -75,6 +79,7 @@ impl H2Connector {
                 .tls_backend_preconfigured(tls)
                 .user_agent("tg-ws-proxy-h2/1")
                 .build()?,
+            warm_slots: Arc::new(Semaphore::new(2)),
             hosts: Mutex::new(HashMap::new()),
             normal_slots: Arc::new(Semaphore::new(16)),
             poll_slots: Arc::new(Semaphore::new(8)),
@@ -140,6 +145,9 @@ impl H2Connector {
             client: self.client.clone(),
             url: format!("https://{host}/api"),
             alternate: None,
+            reserve: None,
+            retry_quic: quic.cloned(),
+            warm_quic: Arc::default(),
             prefer_alternate_until: Arc::default(),
             state,
             normal_slots: Arc::clone(&self.normal_slots),
@@ -181,17 +189,57 @@ async fn probe_version(client: &Client, url: &str, version: Version) -> Result<V
     Ok(version)
 }
 
+// Only allocate a correlation ID once a real QUIC POST has failed.
+struct RetryTrace {
+    id: u64,
+    started: Instant,
+    finished: bool,
+}
+
+impl RetryTrace {
+    fn new(started: Instant) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            started,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for RetryTrace {
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::info!(
+                id = self.id,
+                total_ms = self.started.elapsed().as_millis(),
+                "CF retry cancelled"
+            );
+        }
+    }
+}
+
 impl H2Session {
     pub fn uses_quic(&self) -> bool {
         self.quic.is_some()
     }
 
-    pub fn with_alternate(mut self, host: &str) -> Self {
+    pub fn with_alternate(mut self, host: &str, reserve: Option<String>) -> Self {
+        self.reserve = reserve.map(|host| format!("https://{host}/api"));
         self.alternate = Some(format!("https://{host}/api"));
         self
     }
 
-    async fn post_once(&self, url: &str, body: Bytes, poll: bool, idle: Duration) -> Result<Bytes> {
+    async fn post_once(
+        &self,
+        url: &str,
+        body: Bytes,
+        poll: bool,
+        idle: Duration,
+        force_quic: bool,
+        sent: &mut Option<(Version, Instant)>,
+    ) -> Result<Bytes> {
         let _permit = if poll {
             Arc::clone(&self.poll_slots)
                 .try_acquire_owned()
@@ -204,11 +252,15 @@ impl H2Session {
         } else {
             idle
         };
-        let quic = if url == self.url {
+        let quic = if force_quic {
+            self.retry_quic.as_ref()
+        } else if url == self.url {
             let verified = self.state.lock().await.verified;
             self.quic
                 .as_ref()
                 .filter(|_| verified.is_some_and(|(_, v)| v == Version::HTTP_3))
+        } else if self.warm_quic.load(std::sync::atomic::Ordering::Acquire) {
+            self.quic.as_ref()
         } else {
             None
         };
@@ -217,6 +269,7 @@ impl H2Session {
         } else {
             Version::HTTP_2
         };
+        *sent = Some((version, Instant::now()));
         let mut response = timeout(
             header_wait,
             quic.unwrap_or(&self.client)
@@ -228,7 +281,7 @@ impl H2Session {
                 .send(),
         )
         .await
-        .context("H2 response headers timed out")?
+        .context("CF API response headers timed out")?
         .map_err(reqwest::Error::without_url)?;
         ensure!(
             response.version() == version,
@@ -261,7 +314,7 @@ impl H2Session {
         let mut data = Vec::new();
         while let Some(chunk) = timeout(idle, response.chunk())
             .await
-            .context("H2 response body stalled")?
+            .context("CF API response body stalled")?
             .map_err(reqwest::Error::without_url)?
         {
             ensure!(
@@ -287,27 +340,61 @@ impl H2Session {
             .lock()
             .await
             .is_some_and(|until| until > Instant::now());
+        let mut trace: Option<RetryTrace> = None;
         for attempt in 0..attempts {
             let alternate = self
                 .alternate
                 .as_deref()
                 .filter(|_| prefer_alternate ^ (attempt == 1));
+            let force_quic = attempt > 0 && self.retry_quic.is_some() && self.alternate.is_some();
+            let alternate = if force_quic && attempt == 2 {
+                self.reserve.as_deref().or(alternate)
+            } else {
+                alternate
+            };
             let url = alternate.unwrap_or(&self.url);
-            let idle = if attempts > 1 && attempt == 0 && self.alternate.is_some() {
+            let idle = if (attempts > 1 && attempt == 0 && self.alternate.is_some())
+                || (force_quic && attempt == 1 && self.reserve.is_some())
+            {
                 Duration::from_secs(3)
             } else {
                 BODY_IDLE
             };
-            let result = self.post_once(url, body.clone(), poll, idle).await;
-            if result.as_ref().is_err_and(|e| !e.is::<PollCapacityBusy>())
-                && self.quic.is_some()
-                && url == self.url
+            let mut sent = None;
+            let began = Instant::now();
+            let result = self
+                .post_once(url, body.clone(), poll, idle, force_quic, &mut sent)
+                .await;
+            let elapsed_ms = sent.map_or(began, |(_, at)| at).elapsed().as_millis();
+            if let Some(t) = &trace {
+                let outcome = match &result {
+                    Ok(data) if data.is_empty() => "empty",
+                    Ok(data) if data.len() == 4 && i32::from_le_bytes(data[..].try_into()?) < 0 => {
+                        "server_error"
+                    }
+                    Ok(_) => "reply",
+                    Err(_) => "failed",
+                };
+                tracing::info!(id=t.id, attempt=attempt+1, protocol=?sent.map(|(v,_)|v),
+                    alternate=alternate.is_some(), outcome, elapsed_ms, total_ms=t.started.elapsed().as_millis(),
+                    reason=%result.as_ref().err().map(|e|format!("{e:#}")).unwrap_or_default(), "CF retry result");
+            }
+            if let Err(error) = &result
+                && matches!(sent, Some((Version::HTTP_3, _)))
             {
                 let mut state = self.state.lock().await;
-                if state.verified.is_some_and(|(_, v)| v == Version::HTTP_3) {
-                    state.verified = Some((Instant::now(), Version::HTTP_2));
-                    tracing::info!("media QUIC failed; switched to HTTP/2");
+                let switched = alternate.is_none()
+                    && state.verified.is_some_and(|(_, v)| v == Version::HTTP_3);
+                if alternate.is_some() && alternate == self.alternate.as_deref() {
+                    self.warm_quic
+                        .store(false, std::sync::atomic::Ordering::Release);
                 }
+                if switched {
+                    state.verified = Some((Instant::now(), Version::HTTP_2));
+                }
+                let t = trace.get_or_insert_with(|| RetryTrace::new(began));
+                tracing::info!(id=t.id, attempt=attempt+1, switched, poll, elapsed_ms,
+                    retry_planned=attempt+1 < attempts, reason=%format!("{error:#}"), "CF QUIC request failed");
             }
             if attempt == 1
                 && self.alternate.is_some()
@@ -318,10 +405,19 @@ impl H2Session {
                 tracing::info!("H2 media recovered on alternate route");
             }
             if result.is_ok() || attempt + 1 == attempts {
+                if let Some(t) = &mut trace {
+                    t.finished = true;
+                }
                 return result;
             }
             // Retry the same encrypted MTProto packet; do not reset other H2 streams.
-            sleep(Duration::from_millis(250 * (attempt + 1))).await;
+            if self.retry_quic.is_none()
+                && (attempt != 0
+                    || prefer_alternate
+                    || !self.warm_quic.load(std::sync::atomic::Ordering::Acquire))
+            {
+                sleep(Duration::from_millis(250 * (attempt + 1))).await;
+            }
         }
         unreachable!("at least one attempt")
     }
@@ -705,6 +801,9 @@ mod tests {
         let session = H2Session {
             quic: None,
             client,
+            warm_quic: Arc::default(),
+            reserve: None,
+            retry_quic: None,
             alternate: Some(url.replace("/api", "/backup")),
             url,
             prefer_alternate_until: Arc::default(),
@@ -737,7 +836,14 @@ mod tests {
         );
         assert!(
             session
-                .post_once(&session.url, Bytes::from(vec![4; 40]), false, BODY_IDLE)
+                .post_once(
+                    &session.url,
+                    Bytes::from(vec![4; 40]),
+                    false,
+                    BODY_IDLE,
+                    false,
+                    &mut None
+                )
                 .await
                 .is_err(),
             "a truncated HTTP body must never be delivered"

@@ -29,8 +29,8 @@ android {
         applicationId = "com.danusha.tgwsproxy"
         minSdk = 26
         targetSdk = 36
-        versionCode = 24
-        versionName = "0.5.5"
+        versionCode = 28
+        versionName = "0.5.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
